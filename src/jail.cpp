@@ -877,6 +877,10 @@ void Jail::process(Socket *socket){
 			RPC& rpc = *prpc;
 			string request = rpc.getMethodName();
 			mapstruct parsedata = rpc.getData();
+			string servername;
+			if (parsedata.count("servername")) {
+				servername = parsedata["servername"]->getString();
+			}
 			Logger::log(LOG_INFO, "Execute request '%s'", request.c_str());
 			if (request == "available") {
 				ExecutionLimits jailLimits = configuration->getLimits();
@@ -884,7 +888,7 @@ void Jail::process(Socket *socket){
 				// Next line fixes XML-RPC int limits (-1).
 				memRequested = memRequested > 0 ? memRequested : configuration->getLimits().maxmemory;
 				string status = commandAvailable(memRequested);
-				Logger::logRequest(IP, socket->isSecure(), request, "Memory " + Util::bytesToMemSize(memRequested) + " => " + status);
+				Logger::logRequest(servername, IP, socket->isSecure(), request, "Memory " + Util::bytesToMemSize(memRequested) + " => " + status);
 				Logger::log(LOG_DEBUG, "Status: '%s'", status.c_str());
 				server.send200(rpc.availableResponse(status,
 				        processMonitor::requestsInProgress(),
@@ -897,7 +901,7 @@ void Jail::process(Socket *socket){
 				Logger::log(LOG_INFO, "Executing Task from Server: '%s'", IP.c_str());
 				string adminticket, monitorticket, executionticket;
 				commandRequest(rpc, adminticket, monitorticket, executionticket);
-				Logger::logRequest(IP, socket->isSecure(), request, rpc.getTaskId());
+				Logger::logRequest(servername, IP, socket->isSecure(), request, rpc.getTaskId());
 				server.send200(rpc.requestResponse(adminticket,
 								monitorticket,executionticket,
 								configuration->getPort(),
@@ -905,7 +909,7 @@ void Jail::process(Socket *socket){
 			} else if(request == "directrun") {
 				string homepath, adminticket, executionticket;
 				commandDirectRun(rpc, homepath, adminticket, executionticket);
-				Logger::logRequest(IP, socket->isSecure(), request, rpc.getTaskId());
+				Logger::logRequest(servername, IP, socket->isSecure(), request, rpc.getTaskId());
 				server.send200(rpc.directRunResponse(homepath,
 								adminticket,
 								executionticket,
@@ -916,13 +920,13 @@ void Jail::process(Socket *socket){
 				bool executed,interactive;
 				adminticket=parsedata["adminticket"]->getString();
 				commandGetResult(rpc, adminticket, compilation, execution, executed, interactive);
-				Logger::logRequest(IP, socket->isSecure(), request, rpc.getTaskId());
+				Logger::logRequest(servername, IP, socket->isSecure(), request, rpc.getTaskId());
 				server.send200(rpc.getResultResponse(compilation, execution, executed, interactive));
 			} else if(request == "running") {
 				string adminticket;
 				adminticket = parsedata["adminticket"]->getString();
 				bool running = commandRunning(rpc, adminticket);
-				Logger::logRequest(IP, socket->isSecure(), request, rpc.getTaskId() + (running ? " RUNNING" : " NOT RUNNING"));
+				Logger::logRequest(servername, IP, socket->isSecure(), request, rpc.getTaskId() + (running ? " RUNNING" : " NOT RUNNING"));
 				if (! running && parsedata.count("pluginversion") == 0) {
 					// Restores behaviour of < 2.3 version
 					throw "Ticket invalid";
@@ -932,12 +936,12 @@ void Jail::process(Socket *socket){
 				string adminticket;
 				adminticket = parsedata["adminticket"]->getString();
 				commandStop(rpc, adminticket);
-				Logger::logRequest(IP, socket->isSecure(), request, rpc.getTaskId());
+				Logger::logRequest(servername, IP, socket->isSecure(), request, rpc.getTaskId());
 				server.send200(rpc.stopResponse());
 			} else if(request == "update") {
 				string adminticket = parsedata["adminticket"]->getString();
 				bool ok = commandUpdate(rpc, adminticket);
-				Logger::logRequest(IP, socket->isSecure(), request, rpc.getTaskId() + (ok ? " OK" : " FAIL"));
+				Logger::logRequest(servername, IP, socket->isSecure(), request, rpc.getTaskId() + (ok ? " OK" : " FAIL"));
 				server.send200(rpc.updateResponse(ok));
 			} else { //Error
 				throw HttpException(badRequestCode, "Unknown request:" + request);

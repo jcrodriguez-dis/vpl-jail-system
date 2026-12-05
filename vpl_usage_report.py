@@ -21,7 +21,8 @@ DEFAULT_LOG_PATH = Path("/var/log/vpl/vpl-jail-server.log")
 DEFAULT_DNS_CACHE_PATH = Path.home() / ".vpl_usage_report" / "dns_cache"
 DNS_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 CSV_FIELDS = (
-    "timestamp", "client_ip", "hostname", "tls", "request", "details", "category"
+    "timestamp", "client_ip", "hostname", "tls", "request", "details", "category",
+    "servername",
 )
 
 
@@ -39,10 +40,37 @@ class RequestLogRecord:
     secure: bool
     request: str
     details: str
+    servername: str = ""
 
     @property
     def is_maintenance(self) -> bool:
         return self.client_ip == "local"
+
+    @property
+    def server_key(self) -> Tuple[str, str]:
+        servername = self.servername.strip()
+        return ("servername", servername) if servername else ("ip", self.client_ip)
+
+
+@dataclass
+class ServerUsage:
+    request_counts: Counter = field(default_factory=Counter)
+    measured_tasks: int = 0
+    total_task_seconds: float = 0.0
+
+    @property
+    def api_requests(self) -> int:
+        return sum(self.request_counts.values())
+
+    @property
+    def task_starts(self) -> int:
+        return self.request_counts["request"] + self.request_counts["directrun"]
+
+    @property
+    def average_task_seconds(self) -> Optional[float]:
+        if not self.measured_tasks:
+            return None
+        return self.total_task_seconds / self.measured_tasks
 
 
 @dataclass
@@ -54,6 +82,7 @@ class UsageStats:
     request_counts: Counter = field(default_factory=Counter)
     daily_counts: Counter = field(default_factory=Counter)
     client_counts: Counter = field(default_factory=Counter)
+    servers: Dict[Tuple[str, str], ServerUsage] = field(default_factory=dict)
     tls_requests: int = 0
     plain_requests: int = 0
     clients: Set[str] = field(default_factory=set)
@@ -65,6 +94,20 @@ class UsageStats:
     @property
     def task_starts(self) -> int:
         return self.request_counts["request"] + self.request_counts["directrun"]
+
+    @property
+    def measured_tasks(self) -> int:
+        return sum(server.measured_tasks for server in self.servers.values())
+
+    @property
+    def total_task_seconds(self) -> float:
+        return sum(server.total_task_seconds for server in self.servers.values())
+
+    @property
+    def average_task_seconds(self) -> Optional[float]:
+        if not self.measured_tasks:
+            return None
+        return self.total_task_seconds / self.measured_tasks
 
 
 def parse_time_bound(value: str) -> TimeBound:
@@ -93,7 +136,15 @@ def parse_time_bound(value: str) -> TimeBound:
 
 def parse_request_log_line(line: str) -> RequestLogRecord:
     """Parse one record written by Logger::logRequest."""
-    fields = line.rstrip("\r\n").split(" | ", 4)
+    content = line.rstrip("\r\n")
+    servername = ""
+    fields = content.split(" | ", 5)
+    if len(fields) >= 5 and fields[2] not in ("s", "n"):
+        servername = fields.pop(1)
+    else:
+        if " | servername=" in content:
+            content, servername = content.rsplit(" | servername=", 1)
+        fields = content.split(" | ", 4)
     if len(fields) not in (4, 5):
         raise ValueError("expected four required fields and an optional details field")
 
@@ -117,6 +168,7 @@ def parse_request_log_line(line: str) -> RequestLogRecord:
         secure=secure_field == "s",
         request=request,
         details=details,
+        servername=servername,
     )
 
 
@@ -293,7 +345,42 @@ def write_csv_record(
         record.request,
         record.details,
         "maintenance" if record.is_maintenance else "request",
+        record.servername,
     ))
+
+
+def measure_task_lifetimes(
+    stats: UsageStats,
+    events: List[RequestLogRecord],
+    since: Optional[TimeBound],
+    until: Optional[TimeBound],
+) -> None:
+    pending: Dict[str, RequestLogRecord] = {}
+    for record in sorted(events, key=lambda event: event.timestamp):
+        task_id = record.details.strip()
+        if not task_id:
+            continue
+        prisoner_id = task_id.split("_", 1)[0]
+        if not record.is_maintenance:
+            # A reused prisoner ID supersedes any older, unclosed generation.
+            pending[prisoner_id] = record
+            continue
+
+        start = pending.get(prisoner_id)
+        if start is None:
+            continue
+        expected_id = (
+            prisoner_id if record.request == "Clean zombie task"
+            else start.details.strip()
+        )
+        if task_id != expected_id:
+            continue
+        del pending[prisoner_id]
+        if not is_in_range(start.timestamp, since, until):
+            continue
+        server = stats.servers[start.server_key]
+        server.measured_tasks += 1
+        server.total_task_seconds += (record.timestamp - start.timestamp).total_seconds()
 
 
 def analyze_lines(
@@ -305,6 +392,7 @@ def analyze_lines(
     dns_cache: Optional[DNSLookupCache] = None,
 ) -> UsageStats:
     stats = UsageStats()
+    task_events: List[RequestLogRecord] = []
 
     for line_number, line in enumerate(lines, start=1):
         if not line.strip():
@@ -316,6 +404,14 @@ def analyze_lines(
             if len(stats.malformed_examples) < 5:
                 stats.malformed_examples.append((line_number, str(error)))
             continue
+
+        if (
+            not record.is_maintenance and record.request in ("request", "directrun")
+        ) or (
+            record.is_maintenance
+            and record.request in ("Clean task", "Clean zombie task")
+        ):
+            task_events.append(record)
 
         if not is_in_range(record.timestamp, since, until):
             continue
@@ -345,12 +441,16 @@ def analyze_lines(
         stats.request_counts[record.request] += 1
         stats.daily_counts[record.timestamp.date()] += 1
         stats.client_counts[record.client_ip] += 1
+        if record.server_key not in stats.servers:
+            stats.servers[record.server_key] = ServerUsage()
+        stats.servers[record.server_key].request_counts[record.request] += 1
         stats.clients.add(record.client_ip)
         if record.secure:
             stats.tls_requests += 1
         else:
             stats.plain_requests += 1
 
+    measure_task_lifetimes(stats, task_events, since, until)
     return stats
 
 
@@ -400,6 +500,19 @@ def render_report(
         "Logged records: {}".format(stats.records),
         "API requests: {}".format(stats.api_requests),
         "Task starts (request + directrun): {}".format(stats.task_starts),
+        "Tasks with matched cleanup: {}".format(stats.measured_tasks),
+        "Task starts without a matched cleanup: {}".format(
+            stats.task_starts - stats.measured_tasks
+        ),
+        "Total task lifetime (start to cleanup): {}".format(
+            "{:.2f} s".format(stats.total_task_seconds)
+            if stats.measured_tasks else "N/A"
+        ),
+        "Average task lifetime (start to cleanup): {}".format(
+            "{:.2f} s".format(stats.average_task_seconds)
+            if stats.average_task_seconds is not None else "N/A"
+        ),
+        "Distinct servers (name or fallback IP): {}".format(len(stats.servers)),
         "Distinct client IPs: {}".format(len(stats.clients)),
         "TLS requests: {}".format(stats.tls_requests),
         "Non-TLS requests: {}".format(stats.plain_requests),
@@ -426,17 +539,39 @@ def render_report(
         lines.append("  (none)")
 
     lines.append("")
-    lines.append("Top clients:")
+    lines.append("Usage by server (servername, otherwise IP):")
     top = sorted(
-        stats.client_counts.items(), key=lambda item: (-item[1], item[0])
+        stats.servers.items(),
+        key=lambda item: (-item[1].task_starts, -item[1].api_requests, item[0]),
     )[:top_clients]
     if top:
-        for client_ip, count in top:
-            hostname = stats.hostnames.get(client_ip)
-            label = "{} ({})".format(client_ip, hostname) if hostname else client_ip
-            lines.append("  {}: {}".format(label, count))
+        for (kind, name), server in top:
+            hostname = stats.hostnames.get(name) if kind == "ip" else None
+            label = "{} ({})".format(name, hostname) if hostname else name
+            total = (
+                "{:.2f} s".format(server.total_task_seconds)
+                if server.measured_tasks else "N/A"
+            )
+            average = (
+                "{:.2f} s".format(server.average_task_seconds)
+                if server.average_task_seconds is not None else "N/A"
+            )
+            lines.append(
+                "  {}: {} requests; {} task starts; {} matched cleanups; "
+                "total lifetime {}; average lifetime {}".format(
+                    label, server.api_requests, server.task_starts,
+                    server.measured_tasks, total, average,
+                )
+            )
     else:
         lines.append("  (none)")
+
+    lines.extend((
+        "",
+        "Lifetimes cover tasks started in the selected range, using matching",
+        "cleanups anywhere in the supplied log. Only matched tasks contribute",
+        "to total/average lifetime; this is elapsed time, not execution/CPU time.",
+    ))
 
     if stats.malformed_lines:
         lines.append("")
@@ -480,11 +615,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="write filtered normalized log records to a CSV file",
     )
     parser.add_argument(
+        "--top-servers",
         "--top-clients",
+        dest="top_clients",
         type=int,
         default=10,
         metavar="N",
-        help="number of client IPs to show (default: 10)",
+        help="number of servers to show, ranked by task starts (default: 10)",
     )
     parser.add_argument(
         "--no-reverse-dns",
@@ -501,7 +638,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.top_clients < 1:
-        parser.error("--top-clients must be a positive integer")
+        parser.error("--top-servers/--top-clients must be a positive integer")
     validate_time_range(parser, args.since, args.until)
 
     if args.csv_out is not None:

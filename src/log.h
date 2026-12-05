@@ -63,7 +63,7 @@ public:
 	static bool isForeground() {
 		return Logger::foreground;
 	}
-	static void logRequest(const string clientIP, bool secure,
+	static void logRequest(const string servername, const string clientIP, bool secure,
 			const string request, const string extra="") {
 		const char *logDir = "/var/log/vpl";
 		const char *logFile = "/var/log/vpl/vpl-jail-server.log";
@@ -88,11 +88,12 @@ public:
 		localtime_r(&currentTime, &localTime);
 		strftime(dateTime, sizeof(dateTime), "%Y-%m-%d %H:%M:%S", &localTime);
 		string dateTimeStr = string(dateTime);
+		string safeServername = " | " + escapeLogField(servername);
 		string safeClientIP = " | " + escapeLogField(clientIP);
 		string safeSecure = secure ? " | s" : " | n";
 		string safeRequest = " | " + escapeLogField(request);
 		string safeExtra = extra.empty() ? "" : " | " + escapeLogField(extra);
-		string line = dateTimeStr + safeClientIP + safeSecure + safeRequest + safeExtra + "\n";
+		string line = dateTimeStr + safeServername + safeClientIP + safeSecure + safeRequest + safeExtra + "\n";
 		if (write(fd, line.data(), line.size()) != (ssize_t)line.size()) {
 			log(LOG_ERR, "Cannot write request log %s: %m", logFile);
 		}
